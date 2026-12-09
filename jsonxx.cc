@@ -16,6 +16,11 @@
 #include <limits>
 #include <mutex>
 #include <math.h>
+#include <errno.h>
+#include <stdlib.h>
+#if defined(__APPLE__)
+#include <xlocale.h>
+#endif
 
 // Snippet that creates an assertion function that works both in DEBUG & RELEASE mode.
 // JSONXX_ASSERT(...) macro will redirect to this. assert() macro is kept untouched.
@@ -54,21 +59,265 @@ bool parse_string(std::istream& input, String& value);
 bool parse_identifier(std::istream& input, String& value);
 bool parse_value(std::istream& input, Value& value);
 
+namespace {
+
+typedef std::char_traits<char> traits;
+
+// Inline equivalents of libc++'s istream members (gcount aside); the library calls dominate parse time.
+#if defined(_LIBCPP_VERSION)
+
+inline bool sentry_ok(std::istream& input) {
+    if (input.good()) {
+        if (input.tie())
+            input.tie()->flush();
+        return true;
+    }
+    input.setstate(std::ios_base::failbit);
+    return false;
+}
+
+inline int get_char(std::istream& input) {
+    if (!sentry_ok(input))
+        return traits::eof();
+    int c = input.rdbuf()->sbumpc();
+    if (c == traits::eof())
+        input.setstate(std::ios_base::failbit | std::ios_base::eofbit);
+    return c;
+}
+
+inline int peek_char(std::istream& input) {
+    if (!sentry_ok(input))
+        return traits::eof();
+    int c = input.rdbuf()->sgetc();
+    if (c == traits::eof())
+        input.setstate(std::ios_base::eofbit);
+    return c;
+}
+
+inline void putback_char(std::istream& input, char ch) {
+    input.clear(input.rdstate() & ~std::ios_base::eofbit);
+    if (sentry_ok(input) && input.rdbuf()->sputbackc(ch) == traits::eof())
+        input.setstate(std::ios_base::badbit);
+}
+
+inline void unget_char(std::istream& input) {
+    input.clear(input.rdstate() & ~std::ios_base::eofbit);
+    if (sentry_ok(input) && input.rdbuf()->sungetc() == traits::eof())
+        input.setstate(std::ios_base::badbit);
+}
+
+// Stream already found to use the classic locale by an enclosing parse; getloc() is costly per call.
+thread_local const std::istream* t_classic_stream = nullptr;
+
+// Another locale may change what counts as space or how numbers read.
+inline bool has_classic_locale(std::istream& input) {
+    return &input == t_classic_stream || input.getloc() == std::locale::classic();
+}
+
+class ClassicLocaleScope {
+public:
+    explicit ClassicLocaleScope(std::istream& input) : previous_(t_classic_stream) {
+        if (previous_ != &input && has_classic_locale(input))
+            t_classic_stream = &input;
+    }
+    ~ClassicLocaleScope() {
+        t_classic_stream = previous_;
+    }
+    ClassicLocaleScope(const ClassicLocaleScope&) = delete;
+    ClassicLocaleScope& operator=(const ClassicLocaleScope&) = delete;
+
+private:
+    const std::istream* previous_;
+};
+
+inline bool is_classic_space(int c) {
+    return c == ' ' || (c >= '\t' && c <= '\r');
+}
+
+inline void skip_ws(std::istream& input) {
+    if (!has_classic_locale(input)) {
+        input >> std::ws;
+        return;
+    }
+    if (!sentry_ok(input))
+        return;
+    std::streambuf* buf = input.rdbuf();
+    for (;;) {
+        int c = buf->sgetc();
+        if (c == traits::eof()) {
+            input.setstate(std::ios_base::eofbit);
+            return;
+        }
+        if (!is_classic_space(c))
+            return;
+        buf->sbumpc();
+    }
+}
+
+#else
+
+inline int get_char(std::istream& input) { return input.get(); }
+inline int peek_char(std::istream& input) { return input.peek(); }
+inline void putback_char(std::istream& input, char ch) { input.putback(ch); }
+inline void unget_char(std::istream& input) { input.unget(); }
+inline void skip_ws(std::istream& input) { input >> std::ws; }
+
+struct ClassicLocaleScope {
+    explicit ClassicLocaleScope(std::istream&) {}
+};
+
+#endif
+
+// Batches appends; std::string::push_back is an out-of-line call per character.
+class StringAppender {
+public:
+    explicit StringAppender(String& value) : value_(value) {}
+    void push_back(char ch) {
+        if (length_ == sizeof(buffer_))
+            flush();
+        buffer_[length_++] = ch;
+    }
+    void flush() {
+        value_.append(buffer_, length_);
+        length_ = 0;
+    }
+
+private:
+    String& value_;
+    char buffer_[256];
+    size_t length_ = 0;
+};
+
+inline void get_char(std::istream& input, char& ch) {
+    int c = get_char(input);
+    if (c != traits::eof())
+        ch = traits::to_char_type(c);
+}
+
+enum class FastNumber { Parsed, NotANumber, Fallback };
+
+#if defined(_LIBCPP_VERSION) && defined(__APPLE__)
+
+inline bool is_digit(int c) {
+    return c >= '0' && c <= '9';
+}
+
+// Characters that num_get may take as part of a number in any libc++ version.
+inline bool is_number_char(int c) {
+    return is_digit(c) || c == '.' || c == '+' || c == '-' ||
+        (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F') ||
+        c == 'x' || c == 'X' || c == 'p' || c == 'P' ||
+        c == 'i' || c == 'I' || c == 'n' || c == 'N';
+}
+
+// Hex, inf/nan, overflow and other odd input fall back to `>>`, whose result varies across libc++ versions.
+FastNumber parse_number_fast(std::istream& input, Number& value, std::streampos rollback) {
+    if (rollback == std::streampos(-1) || !input.good() || !has_classic_locale(input))
+        return FastNumber::Fallback;
+    if (input.tie())
+        input.tie()->flush();
+
+    std::streambuf* buf = input.rdbuf();
+    int c = buf->sgetc();
+    if (c == traits::eof())
+        return FastNumber::Fallback;
+    if (!is_number_char(c))
+        return FastNumber::NotANumber;
+    if (c == 'n' || c == 'N' || c == 'i' || c == 'I') {
+        // Only "nan" and "inf" can read as numbers, and only in some versions.
+        const int next = buf->snextc();
+        if (buf->sungetc() == traits::eof()) {
+            input.seekg(rollback);
+            return FastNumber::Fallback;
+        }
+        const bool maybe_special = (c == 'n' || c == 'N') ? (next == 'a' || next == 'A') : (next == 'n' || next == 'N');
+        return maybe_special ? FastNumber::Fallback : FastNumber::NotANumber;
+    }
+    if (!is_digit(c) && c != '-' && c != '+' && c != '.')
+        return FastNumber::NotANumber;
+
+    char text[128];
+    size_t length = 0;
+    size_t mantissa_digits = 0;
+    const size_t max_length = sizeof(text) - 1;
+    auto take = [&]() {
+        text[length++] = traits::to_char_type(c);
+        buf->sbumpc();
+        c = buf->sgetc();
+    };
+    auto take_digits = [&]() {
+        size_t count = 0;
+        while (is_digit(c) && length < max_length) {
+            take();
+            ++count;
+        }
+        return count;
+    };
+
+    bool ok = true;
+    if (c == '-' || c == '+')
+        take();
+    mantissa_digits += take_digits();
+    if (c == '.' && length < max_length) {
+        take();
+        mantissa_digits += take_digits();
+    }
+    if (mantissa_digits == 0) {
+        ok = false;
+    } else if ((c == 'e' || c == 'E') && length < max_length) {
+        take();
+        if ((c == '-' || c == '+') && length < max_length)
+            take();
+        ok = take_digits() > 0;
+    }
+    if (ok && (length >= max_length || is_number_char(c)))
+        ok = false;
+
+    if (ok) {
+        text[length] = '\0';
+        const int saved_errno = errno;
+        errno = 0;
+        char* end = nullptr;
+        const Number parsed = strtold_l(text, &end, (locale_t)0);
+        const int conversion_errno = errno;
+        errno = saved_errno;
+        if (end == text + length && conversion_errno == 0) {
+            value = parsed;
+            if (c == traits::eof())
+                input.setstate(std::ios_base::eofbit);
+            return FastNumber::Parsed;
+        }
+    }
+
+    input.seekg(rollback);
+    return FastNumber::Fallback;
+}
+
+#else
+
+inline FastNumber parse_number_fast(std::istream&, Number&, std::streampos) {
+    return FastNumber::Fallback;
+}
+
+#endif
+
+}  // namespace
+
 // Try to consume characters from the input stream and match the
 // pattern string.
 bool match(const char* pattern, std::istream& input) {
-    input >> std::ws;
+    skip_ws(input);
     const char* cur(pattern);
     char ch(0);
     while(input && !input.eof() && *cur != 0) {
-        input.get(ch);
+        get_char(input, ch);
         if (ch != *cur) {
-            input.putback(ch);
+            putback_char(input, ch);
             if( parse_comment(input) )
                 continue;
             while (cur > pattern) {
                 cur--;
-                input.putback(*cur);
+                putback_char(input, *cur);
             }
             return false;
         } else {
@@ -85,60 +334,62 @@ bool parse_string(std::istream& input, String& value) {
             return false;
         }
         delimiter = '\'';
-        if (input.peek() != delimiter) {
+        if (peek_char(input) != delimiter) {
             return false;
         }
-        input.get(ch);
+        get_char(input, ch);
     }
+    StringAppender out(value);
     while(!input.eof() && input.good()) {
-        input.get(ch);
+        get_char(input, ch);
         if (ch == delimiter) {
             break;
         }
         if (ch == '\\') {
-            input.get(ch);
+            get_char(input, ch);
             switch(ch) {
                 case '\\':
                 case '/':
-                    value.push_back(ch);
+                    out.push_back(ch);
                     break;
                 case 'b':
-                    value.push_back('\b');
+                    out.push_back('\b');
                     break;
                 case 'f':
-                    value.push_back('\f');
+                    out.push_back('\f');
                     break;
                 case 'n':
-                    value.push_back('\n');
+                    out.push_back('\n');
                     break;
                 case 'r':
-                    value.push_back('\r');
+                    out.push_back('\r');
                     break;
                 case 't':
-                    value.push_back('\t');
+                    out.push_back('\t');
                     break;
                 case 'u': {
                         int i;
                         std::stringstream ss;
                         for( i = 0; (!input.eof() && input.good()) && i < 4; ++i ) {
-                            input.get(ch);
+                            get_char(input, ch);
                             ss << std::hex << ch;
                         }
                         if( input.good() && (ss >> i) )
-                            value.push_back(i);
+                            out.push_back(i);
                     }
                     break;
                 default:
                     if (ch != delimiter) {
-                        value.push_back('\\');
-                        value.push_back(ch);
-                    } else value.push_back(ch);
+                        out.push_back('\\');
+                        out.push_back(ch);
+                    } else out.push_back(ch);
                     break;
             }
         } else {
-            value.push_back(ch);
+            out.push_back(ch);
         }
     }
+    out.flush();
     if (input && ch == delimiter) {
         return true;
     } else {
@@ -147,16 +398,16 @@ bool parse_string(std::istream& input, String& value) {
 }
 
 bool parse_identifier(std::istream& input, String& value) {
-    input >> std::ws;
+    skip_ws(input);
 
     char ch = '\0', delimiter = ':';
     bool first = true;
 
     while(!input.eof() && input.good()) {
-        input.get(ch);
+        get_char(input, ch);
 
         if (ch == delimiter) {
-            input.unget();
+            unget_char(input);
             break;
         }
 
@@ -175,7 +426,7 @@ bool parse_identifier(std::istream& input, String& value) {
             value.push_back(ch);            
         }
         else if(ch == '\t' || ch == ' ') {
-            input >> std::ws;
+            skip_ws(input);
         }
     }
     if (input && ch == delimiter) {
@@ -186,9 +437,18 @@ bool parse_identifier(std::istream& input, String& value) {
 }
 
 bool parse_number(std::istream& input, Number& value) {
-    input >> std::ws;
+    skip_ws(input);
     std::streampos rollback = input.tellg();
-    input >> value;
+    switch (parse_number_fast(input, value, rollback)) {
+        case FastNumber::NotANumber:
+            value = 0;  // as the failed `input >> value` would leave it
+            return false;
+        case FastNumber::Parsed:
+            break;
+        case FastNumber::Fallback:
+            input >> value;
+            break;
+    }
     if (input.fail()) {
         if (parse_number_inf(input, value, rollback)) {
             return true;
@@ -261,7 +521,7 @@ bool parse_null(std::istream& input) {
     if (Parser == Strict) {
         return false;
     }
-    return (input.peek()==',');
+    return (peek_char(input)==',');
 }
 
 bool parse_array(std::istream& input, Array& array) {
@@ -274,33 +534,33 @@ bool parse_object(std::istream& input, Object& object) {
 
 bool parse_comment(std::istream &input) {
     if( Parser == Permissive )
-    if( !input.eof() && input.peek() == '/' )
+    if( !input.eof() && peek_char(input) == '/' )
     {
         char ch0(0);
-        input.get(ch0);
+        get_char(input, ch0);
 
         if( !input.eof() )
         {
             char ch1(0);
-            input.get(ch1);
+            get_char(input, ch1);
 
             if( ch0 == '/' && ch1 == '/' )
             {
                 // trim chars till \r or \n
-                for( char ch(0); !input.eof() && (input.peek() != '\r' && input.peek() != '\n'); )
-                    input.get(ch);
+                for( char ch(0); !input.eof() && (peek_char(input) != '\r' && peek_char(input) != '\n'); )
+                    get_char(input, ch);
 
                 // consume spaces, tabs, \r or \n, in case no eof is found
                 if( !input.eof() )
-                    input >> std::ws;
+                    skip_ws(input);
                 return true;
             }
 
-            input.unget();
+            unget_char(input);
             input.clear();
         }
 
-        input.unget();
+        unget_char(input);
         input.clear();
     }
 
@@ -319,6 +579,7 @@ Object::~Object() {
 }
 
 bool Object::parse(std::istream& input, Object& object) {
+    ClassicLocaleScope locale_scope(input);
     object.reset();
 
     if (!match("{", input)) {
@@ -333,7 +594,7 @@ bool Object::parse(std::istream& input, Object& object) {
         if(UnquotedKeys == Enabled) {
             if (!parse_identifier(input, key)) {
                 if (Parser == Permissive) {
-                    if (input.peek() == '}')
+                    if (peek_char(input) == '}')
                         break;
                 }
                 return false;
@@ -342,7 +603,7 @@ bool Object::parse(std::istream& input, Object& object) {
         else {
             if (!parse_string(input, key)) {
                 if (Parser == Permissive) {
-                    if (input.peek() == '}')
+                    if (peek_char(input) == '}')
                         break;
                 }
                 return false;
@@ -385,6 +646,7 @@ void Value::reset() {
 }
 
 bool Value::parse(std::istream& input, Value& value) {
+    ClassicLocaleScope locale_scope(input);
     value.reset();
 
     std::string string_value;
@@ -407,7 +669,7 @@ bool Value::parse(std::istream& input, Value& value) {
         value.type_ = NULL_;
         return true;
     }
-    if (input.peek() == '[') {
+    if (peek_char(input) == '[') {
         value.array_value_ = new Array();
         if (parse_array(input, *value.array_value_)) {
             value.type_ = ARRAY_;
@@ -431,6 +693,7 @@ Array::~Array() {
 }
 
 bool Array::parse(std::istream& input, Array& array) {
+    ClassicLocaleScope locale_scope(input);
     array.reset();
 
     if (!match("[", input)) {

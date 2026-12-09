@@ -5,6 +5,9 @@
 // Include a few samples from http://www.json.org
 
 #include <cassert>
+#include <cmath>
+#include <cstdlib>
+#include <locale>
 #include <sstream>
 #include <string>
 #include <iostream>
@@ -37,6 +40,10 @@ std::string remove_whitespace(const std::string& str) {
 }
 
 struct custom_type {};      // Used in a test elsewhere
+
+struct comma_decimal : std::numpunct<char> {
+    char do_decimal_point() const override { return ','; }
+};
 
 int main(int argc, const char **argv) {
 
@@ -122,6 +129,116 @@ int main(int argc, const char **argv) {
         string teststr(" }");
         istringstream input(teststr);
         TEST(match("}", input));
+    }
+    {
+        const char* numbers[] = {
+            "0", "-0", "00", "007", "1.", ".5", "-.5", "+6", "0.1", "-1.5E-3", "1e+5", "1E05",
+            "2.2250738585072014e-308", "9007199254740993", "3.14159265358979323846264338327950288419716939937510",
+        };
+        for (const char* text : numbers) {
+            istringstream input(text);
+            Number value = 12345;
+            TEST(parse_number(input, value));
+            TEST(value == strtold(text, nullptr));
+            TEST(signbit(value) == signbit(strtold(text, nullptr)));
+            TEST(input.eof() && !input.fail());
+        }
+        string digits(200, '7');
+        istringstream input(digits + "]");
+        Number value;
+        TEST(parse_number(input, value));
+        TEST(value == strtold(digits.c_str(), nullptr));
+        TEST(input.peek() == ']');
+    }
+    {
+        istringstream input(" \t-12.5e1 ,3");
+        Number value;
+        TEST(parse_number(input, value));
+        TEST(value == -125);
+        TEST(!input.eof());
+        TEST(input.tellg() == 9);
+    }
+    {
+        // parse_number_inf turns an underflow (1e-400) into +infinity too.
+        const char* texts[] = { "1e400", "-1e400", "1e-400" };
+        const Number expected[] = { INFINITY, -INFINITY, INFINITY };
+        for (int i = 0; i < 3; ++i) {
+            istringstream input(texts[i]);
+            Number value;
+            TEST(parse_number(input, value));
+            TEST(value == expected[i]);
+        }
+#if JSONXX_HANDLE_INFINITY
+        istringstream input("-1.7976931348623157e308");
+        Number value;
+        TEST(parse_number(input, value));
+        TEST(value == -INFINITY);
+#endif
+    }
+    {
+        const char* texts[] = { "-", "+", ".", "1e", "1e+", "12abc", "--1", "null", "true", "nan", "inf", "x1", "[1]", "4.9e-324", "1.7976931348623159e308" };
+        for (const char* text : texts) {
+            istringstream input(string("  ") + text);
+            Number value;
+            TEST(!parse_number(input, value));
+            TEST(input.good());
+            TEST(input.tellg() == 2);
+        }
+    }
+    {
+        Array a;
+        TEST(a.parse("[1.5e3x]") == false);
+        TEST(a.parse("[1.2.3]") == false);
+        TEST(a.parse("[1e5e5]") == false);
+        TEST(a.parse("[-0, 1e2, 2.5]"));
+        TEST(signbit(a.get<Number>(0)));
+        TEST(a.get<Number>(1) == 100);
+        TEST(a.get<Number>(2) == 2.5);
+    }
+    {
+        istringstream input("[1]2");
+        Array a;
+        TEST(a.parse(input));
+        Value v;
+        TEST(v.parse(input));
+        TEST(v.get<Number>() == 2);
+        TEST(input.eof() && !input.fail());
+        TEST(!v.parse(input));
+    }
+    {
+        Array a;
+        TEST(a.parse("\v[\f1\r,\n2\t, 3 ]\v"));
+        TEST(a.size() == 3);
+        TEST(!a.parse("[\xa0" "1]"));
+        TEST(!a.parse("[1\x85]"));
+        istringstream input(" \t\r\n\v\f}");
+        TEST(match("}", input));
+        TEST(input.peek() == EOF);
+    }
+    {
+        istringstream input(UnquotedKeys == Enabled ? "{a:1} [2] \"s\" 3," : "{\"a\":1} [2] \"s\" 3,");
+        Object o;
+        Array a;
+        Value v;
+        TEST(o.parse(input) && o.get<Number>("a") == 1);
+        TEST(a.parse(input) && a.get<Number>(0) == 2);
+        TEST(v.parse(input) && v.get<String>() == "s");
+        TEST(v.parse(input) && v.get<Number>() == 3);
+        TEST(input.peek() == ',');
+    }
+    {
+        istringstream input("1,5");
+        input.imbue(locale(locale::classic(), new comma_decimal));
+        Number value;
+        TEST(parse_number(input, value));
+        TEST(value == 1.5);
+    }
+    if (Parser == Permissive) {
+        Array a;
+        TEST(a.parse("[1 // one\n, 2 //two\n]"));
+        TEST(a.size() == 2);
+        TEST(a.parse("['a\\u0041', \"b\"]"));
+        TEST(a.get<String>(0) == "aA");
     }
     {
         string teststr("{ \"field1\" : 6 }");
@@ -342,15 +459,18 @@ int main(int argc, const char **argv) {
         TEST(o.parse(input));
         TEST(o.has<String>("file"));
         TEST(o.has<Object>("types"));
-        TEST(o.get<String>("file", "lol.txt") == "test.txt");
+        const String fileDefault = "lol.txt";
+        TEST(o.get<String>("file", fileDefault) == "test.txt");
         TEST(o.get<Object>("types").has<Number>("one"));
         TEST(!o.get<Object>("types").has<Number>("three"));
-        TEST(o.get<Object>("types").get<Number>("three", 3) == 3);
+        const Number threeDefault = 3;
+        TEST(o.get<Object>("types").get<Number>("three", threeDefault) == 3);
         TEST(o.has<Array>("list"));
         TEST(o.get<Array>("list").has<String>(0));
         TEST(!o.get<Array>("list").has<String>(2));
         TEST(o.get<Array>("list").get<String>(0) == "string");
-        TEST(o.get<Array>("list").get<String>(2, "test") == "test");
+        const String listDefault = "test";
+        TEST(o.get<Array>("list").get<String>(2, listDefault) == "test");
     }
 
     if( Parser != Strict && UnquotedKeys == Disabled /* '/' not supported as an identifier */ ) 
